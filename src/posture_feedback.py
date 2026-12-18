@@ -122,36 +122,40 @@ POSE_TARGET_RULES = {
     }
 }
 
+SYMMETRIC_POSES = {
+    "Vrikshasana",
+    "Virabhadrasana I",
+    "Virabhadrasana II",
+    "Anantasana",
+    "Ardhakati Chakrasana",
+    "Trikonasana",
+}
+
+
+def _mirror_angles(angles: Dict[str, float]) -> Dict[str, float]:
+    """Swaps left_* and right_* joint angles for side-agnostic pose evaluation."""
+    mirrored = {}
+    for k, v in angles.items():
+        if k.startswith("left_"):
+            mirrored["right_" + k[5:]] = v
+        elif k.startswith("right_"):
+            mirrored["left_" + k[6:]] = v
+        else:
+            mirrored[k] = v
+    return mirrored
+
+
 class PostureEvaluator:
     """Evaluates posture correctness and calculates biomechanical accuracy score."""
 
     def __init__(self, rules: Dict[str, Dict] = None):
         self.rules = rules if rules is not None else POSE_TARGET_RULES
 
-    def evaluate(
+    def _evaluate_single(
         self,
-        pose_name: str,
+        pose_rules: Dict[str, Tuple[float, float, str]],
         angles: Dict[str, float],
-        confidence: float
     ) -> Dict[str, Any]:
-        """
-        Evaluates detected pose against target biomechanical joint rules.
-
-        :param pose_name: Name of detected yoga pose.
-        :param angles: Dict of computed joint angles.
-        :param confidence: Classification model confidence (0.0 to 1.0).
-        :return: Dict containing correctness status, accuracy percentage, feedback list, and angle comparisons.
-        """
-        if pose_name not in self.rules:
-            return {
-                "is_correct": True,
-                "accuracy_score": 100.0,
-                "status": "Detected",
-                "feedback": ["Pose detected. Maintain your posture."],
-                "angle_analysis": {}
-            }
-
-        pose_rules = self.rules[pose_name]
         feedback_messages = []
         angle_analysis = {}
         joint_scores = []
@@ -160,8 +164,7 @@ class PostureEvaluator:
         for angle_name, (min_val, max_val, suggestion) in pose_rules.items():
             current_val = angles.get(angle_name, 0.0)
             passed = min_val <= current_val <= max_val
-            
-            # Accuracy percentage per joint angle
+
             mid_val = (min_val + max_val) / 2.0
             tol = max(15.0, (max_val - min_val) / 2.0)
             diff = abs(current_val - mid_val)
@@ -170,16 +173,16 @@ class PostureEvaluator:
                 joint_score = 100.0
             else:
                 joint_score = max(0.0, 100.0 - ((diff - tol) / tol) * 100.0)
-                
+
             joint_scores.append(joint_score)
-            
+
             angle_analysis[angle_name] = {
                 "current": round(current_val, 1),
                 "target_range": (min_val, max_val),
                 "passed": passed,
                 "score": round(joint_score, 1)
             }
-            
+
             if not passed:
                 all_passed = False
                 if current_val < min_val:
@@ -203,3 +206,30 @@ class PostureEvaluator:
             "feedback": feedback_messages,
             "angle_analysis": angle_analysis
         }
+
+    def evaluate(
+        self,
+        pose_name: str,
+        angles: Dict[str, float],
+        confidence: float
+    ) -> Dict[str, Any]:
+        """
+        Evaluates detected pose against target biomechanical joint rules.
+        For unilateral poses, evaluates both left and right orientations and selects the best match.
+        """
+        if pose_name not in self.rules:
+            return {
+                "is_correct": True,
+                "accuracy_score": 100.0,
+                "status": "Detected",
+                "feedback": ["Pose detected. Maintain your posture."],
+                "angle_analysis": {}
+            }
+
+        pose_rules = self.rules[pose_name]
+        primary = self._evaluate_single(pose_rules, angles)
+        if pose_name in SYMMETRIC_POSES:
+            mirrored = self._evaluate_single(pose_rules, _mirror_angles(angles))
+            if mirrored["accuracy_score"] > primary["accuracy_score"]:
+                return mirrored
+        return primary

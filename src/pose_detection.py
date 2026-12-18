@@ -11,15 +11,20 @@ from typing import Tuple, Optional, List, Dict, Any
 
 def _get_mp_solutions():
     """Robustly retrieves MediaPipe solutions module across main thread, worker threads, and cloud environments."""
-    if hasattr(mp, "solutions") and mp.solutions is not None:
-        return mp.solutions
+    solutions = getattr(mp, "solutions", None)
+    if solutions is not None:
+        return solutions
     if "mediapipe.python.solutions" in sys.modules:
         return sys.modules["mediapipe.python.solutions"]
     try:
         import mediapipe.python.solutions as solutions
         return solutions
-    except Exception:
-        return mp.solutions
+    except Exception as exc:
+        mp_ver = getattr(mp, "__version__", "unknown")
+        raise RuntimeError(
+            f"MediaPipe {mp_ver} does not expose 'mediapipe.solutions'. "
+            "Install a compatible version: pip install 'mediapipe>=0.10.14,<0.10.20'."
+        ) from exc
 
 class PoseDetector:
     """Wrapper class around MediaPipe Pose estimation engine optimized for high FPS and camera accuracy."""
@@ -33,6 +38,7 @@ class PoseDetector:
         min_tracking_confidence: float = 0.55
     ):
         solutions = _get_mp_solutions()
+        self.static_image_mode = static_image_mode
         self.mp_pose = solutions.pose
         self.mp_drawing = solutions.drawing_utils
         self.mp_drawing_styles = solutions.drawing_styles
@@ -59,7 +65,7 @@ class PoseDetector:
 
         # Efficiency Optimization: Optional fast resize if camera resolution is excessively large
         h, w = frame.shape[:2]
-        if max(h, w) > target_max_dim and not self.pose._static_image_mode:
+        if max(h, w) > target_max_dim and not self.static_image_mode:
             scale = target_max_dim / float(max(h, w))
             frame = cv2.resize(frame, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
 
@@ -80,7 +86,8 @@ class PoseDetector:
         self,
         frame: np.ndarray,
         results: Any,
-        draw_bbox: bool = False
+        draw_bbox: bool = False,
+        in_place: bool = False
     ) -> np.ndarray:
         """
         Draws 33 pose landmarks and skeleton connections on the frame.
@@ -88,9 +95,10 @@ class PoseDetector:
         :param frame: Image frame (BGR).
         :param results: MediaPipe pose process output.
         :param draw_bbox: If True, draws a bounding box around detected person.
+        :param in_place: If True, draws directly on frame to avoid extra copies in real-time video.
         :return: Frame with drawn landmarks.
         """
-        annotated_frame = frame.copy()
+        annotated_frame = frame if in_place else frame.copy()
         if results is None or not results.pose_landmarks:
             return annotated_frame
 
@@ -151,12 +159,13 @@ class PoseDetector:
         confidence: float,
         is_correct: bool,
         status_text: str,
-        feedback_msgs: List[str]
+        feedback_msgs: List[str],
+        in_place: bool = False
     ) -> np.ndarray:
         """
         Renders a sleek real-time HUD banner directly on the video frame.
         """
-        annotated = frame.copy()
+        annotated = frame if in_place else frame.copy()
         h, w, _ = frame.shape
         
         # Header banner rectangle background

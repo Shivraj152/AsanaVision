@@ -73,6 +73,17 @@ class TestPoseModule(unittest.TestCase):
         res = evaluator.evaluate("Virabhadrasana II", angles, 0.95)
         self.assertTrue(res["is_correct"])
 
+    def test_posture_evaluator_vrikshasana_mirrored(self):
+        evaluator = PostureEvaluator()
+        angles = {
+            "left_knee_angle": 60.0,
+            "right_knee_angle": 170.0,
+            "torso_vertical_angle": 5.0
+        }
+        res = evaluator.evaluate("Vrikshasana", angles, 0.95)
+        self.assertTrue(res["is_correct"])
+        self.assertEqual(res["status"], "Correct Posture")
+
     def test_predictor_missing_model(self):
         predictor = PosePredictor(model_path="non_existent_model.pkl")
         label, conf = predictor.predict(np.zeros(109))

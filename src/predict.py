@@ -13,9 +13,15 @@ class PosePredictor:
     """Wrapper class for model loading, real-time inference, and temporal smoothing."""
 
     def __init__(self, model_path: str = "models/yoga_model.pkl", buffer_size: int = 7):
+        if not os.path.isabs(model_path) and not os.path.exists(model_path):
+            repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            candidate = os.path.join(repo_root, model_path)
+            if os.path.exists(candidate):
+                model_path = candidate
         self.model_path = model_path
         self.model = None
         self.classes = []
+        self.load_error: Optional[str] = None
         self.history = deque(maxlen=buffer_size)
         self._load_model()
 
@@ -23,18 +29,21 @@ class PosePredictor:
         """Loads model file from disk with robust error checking."""
         if not os.path.exists(self.model_path):
             self.model = None
+            self.load_error = f"Model file not found at {self.model_path}"
             return
 
         try:
             self.model = joblib.load(self.model_path)
+            self.load_error = None
             if hasattr(self.model, "classes_"):
                 self.classes = list(self.model.classes_)
             elif hasattr(self.model, "named_steps"):
                 last_step = list(self.model.named_steps.values())[-1]
                 if hasattr(last_step, "classes_"):
                     self.classes = list(last_step.classes_)
-        except Exception:
+        except Exception as exc:
             self.model = None
+            self.load_error = str(exc)
 
     def is_model_loaded(self) -> bool:
         """Returns True if trained model is loaded and ready for prediction."""

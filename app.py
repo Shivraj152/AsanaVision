@@ -5,6 +5,7 @@ Card Mosaic + Asana Library + Earthy & Holistic Yoga Style Interface across 20 Y
 
 import os
 import sys
+import io
 import time
 import json
 import cv2
@@ -15,7 +16,9 @@ import streamlit as st
 import matplotlib.pyplot as plt
 
 # Include project root in sys.path
-sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+if BASE_DIR not in sys.path:
+    sys.path.append(BASE_DIR)
 
 from src.pose_detection import PoseDetector
 from src.feature_extraction import extract_features_from_mediapipe, extract_joint_angles
@@ -23,21 +26,40 @@ from src.posture_feedback import PostureEvaluator
 from src.predict import PosePredictor
 from src.reference_guides import YOGA_POSE_GUIDES
 
-# WebRTC Streamer Integration for Browser / Web Deployment
-try:
-    from streamlit_webrtc import webrtc_streamer, WebRtcMode, RTCConfiguration
-    import av
-    HAS_WEBRTC = True
-except Exception:
-    HAS_WEBRTC = False
-
-RTC_CONFIGURATION = RTCConfiguration(
-    {"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]}
-)
 
 @st.cache_resource
-def get_webrtc_pose_detector():
-    return PoseDetector(static_image_mode=False, min_detection_confidence=0.55)
+def get_live_pose_detector():
+    return PoseDetector(static_image_mode=False, model_complexity=1, min_detection_confidence=0.55, min_tracking_confidence=0.55)
+
+
+@st.cache_resource
+def get_static_pose_detector():
+    return PoseDetector(static_image_mode=True, model_complexity=1, min_detection_confidence=0.55)
+
+
+@st.cache_resource
+def get_pose_predictor():
+    model_path = os.path.join(BASE_DIR, "models", "yoga_model.pkl")
+    predictor = PosePredictor(model_path=model_path)
+    if not predictor.is_model_loaded():
+        try:
+            from scripts.generate_synthetic_data import create_dataset
+            from src.train_model import ModelTrainer, SUPPORTED_POSES
+            data_path = os.path.join(BASE_DIR, "data", "processed", "pose_landmarks.csv")
+            os.makedirs(os.path.dirname(data_path), exist_ok=True)
+            create_dataset(data_path, samples_per_pose=350, poses=SUPPORTED_POSES)
+            trainer = ModelTrainer(data_path)
+            trainer.train_and_evaluate()
+            trainer.save_model(model_dir=os.path.join(BASE_DIR, "models"))
+            predictor = PosePredictor(model_path=model_path)
+        except Exception as exc:
+            predictor.load_error = f"{predictor.load_error or 'Model missing'} | Auto-train failed: {exc}"
+    return predictor
+
+
+@st.cache_resource
+def get_posture_evaluator():
+    return PostureEvaluator()
 
 
 # Page Configuration
@@ -372,45 +394,45 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
+def _try_open_camera(idx: int, backend=None):
+    """Attempts to open a camera index with warmup reads and low-latency buffer settings."""
+    cap = cv2.VideoCapture(idx, backend) if backend is not None else cv2.VideoCapture(idx)
+    if not cap.isOpened():
+        cap.release()
+        return None
+
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+
+    for _ in range(3):
+        ret, test_frame = cap.read()
+        if ret and test_frame is not None:
+            return cap
+        time.sleep(0.05)
+
+    cap.release()
+    return None
+
+
 def open_webcam(device_index: int = 0):
     """
-    Robust camera initialization supporting Windows DirectShow (CAP_DSHOW) and multi-index probing.
+    Robust camera initialization supporting Windows (DirectShow/MSMF), Linux/macOS, and multi-index probing.
     """
-    cap = cv2.VideoCapture(device_index, cv2.CAP_DSHOW)
-    if cap.isOpened():
-        ret, test_frame = cap.read()
-        if ret and test_frame is not None:
-            return cap, device_index
-        cap.release()
+    backends = [cv2.CAP_DSHOW, cv2.CAP_MSMF, None] if sys.platform.startswith("win") else [None]
+    indices = [device_index] + [i for i in range(4) if i != device_index]
 
-    cap = cv2.VideoCapture(device_index)
-    if cap.isOpened():
-        ret, test_frame = cap.read()
-        if ret and test_frame is not None:
-            return cap, device_index
-        cap.release()
-
-    for idx in range(4):
-        if idx == device_index:
-            continue
-        cap = cv2.VideoCapture(idx, cv2.CAP_DSHOW)
-        if cap.isOpened():
-            ret, test_frame = cap.read()
-            if ret and test_frame is not None:
+    for idx in indices:
+        for backend in backends:
+            cap = _try_open_camera(idx, backend)
+            if cap is not None:
                 return cap, idx
-            cap.release()
-
-        cap = cv2.VideoCapture(idx)
-        if cap.isOpened():
-            ret, test_frame = cap.read()
-            if ret and test_frame is not None:
-                return cap, idx
-            cap.release()
 
     return None, device_index
 
+@st.cache_data
 def load_metrics_json():
-    metrics_path = "models/model_metrics.json"
+    metrics_path = os.path.join(BASE_DIR, "models", "model_metrics.json")
     if os.path.exists(metrics_path):
         try:
             with open(metrics_path, "r") as f:
@@ -419,28 +441,34 @@ def load_metrics_json():
             return None
     return None
 
-def plot_confusion_matrix(cm, labels):
+@st.cache_data
+def render_confusion_matrix_png(cm_list, labels_tuple):
+    cm = np.array(cm_list)
     fig, ax = plt.subplots(figsize=(8, 6))
     im = ax.imshow(cm, interpolation='nearest', cmap=plt.cm.YlGn)
     ax.figure.colorbar(im, ax=ax)
-    
+
     ax.set(xticks=np.arange(cm.shape[1]),
            yticks=np.arange(cm.shape[0]),
-           xticklabels=[l[:4] for l in labels],
-           yticklabels=[l[:4] for l in labels],
+           xticklabels=[l[:4] for l in labels_tuple],
+           yticklabels=[l[:4] for l in labels_tuple],
            ylabel='True Pose',
            xlabel='Predicted Pose',
            title='20-Pose Classifier Confusion Matrix')
-    
+
     plt.setp(ax.get_xticklabels(), rotation=45, ha="right", rotation_mode="anchor")
-    
+
     for i in range(cm.shape[0]):
         for j in range(cm.shape[1]):
             ax.text(j, i, format(cm[i, j], 'd'),
                     ha="center", va="center",
                     color="white" if cm[i, j] > cm.max() / 2. else "black")
     fig.tight_layout()
-    return fig
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=110)
+    plt.close(fig)
+    buf.seek(0)
+    return buf.getvalue()
 
 def process_single_frame(frame, detector, predictor, evaluator, target_pose_override="Any Pose (Auto-detect)"):
     """Processes a single BGR frame, applies pose classification, body visibility gating, and posture evaluation."""
@@ -484,7 +512,8 @@ def process_single_frame(frame, detector, predictor, evaluator, target_pose_over
             confidence,
             evaluation["is_correct"],
             evaluation["status"],
-            evaluation["feedback"]
+            evaluation["feedback"],
+            in_place=True
         )
         return annotated_frame, eval_pose, confidence, evaluation, angles_dict
     else:
@@ -540,7 +569,7 @@ def main():
         all_20_poses
     )
     
-    auto_detect_mode = st.sidebar.checkbox("Auto-detect Any Pose Automatically", value=False)
+    auto_detect_mode = st.sidebar.checkbox("Auto-detect Any Pose Automatically", value=True)
     target_pose_filter = "Any Pose (Auto-detect)" if auto_detect_mode else selected_pose_guide
 
     st.sidebar.markdown('<div class="sidebar-section-header">PRACTICE ENVIRONMENT</div>', unsafe_allow_html=True)
@@ -561,22 +590,24 @@ def main():
         "📚 Academic Info"
     ])
 
-    predictor = PosePredictor(model_path="models/yoga_model.pkl")
-    evaluator = PostureEvaluator()
+    predictor = get_pose_predictor()
+    evaluator = get_posture_evaluator()
 
     with tab_live:
         if not predictor.is_model_loaded():
-            st.warning("⚠️ Trained model artifact `models/yoga_model.pkl` not found.")
+            st.warning(f"⚠️ Trained model artifact `models/yoga_model.pkl` could not be loaded ({predictor.load_error or 'not found'}).")
             st.info("Please train the model first by clicking below or running `python scripts/train.py`.")
             
             if st.button("🚀 Train 20-Pose Model Now"):
                 with st.spinner("Generating landmarks and training 20-pose model..."):
                     from scripts.generate_synthetic_data import create_dataset
                     from src.train_model import ModelTrainer, SUPPORTED_POSES
-                    create_dataset("data/processed/pose_landmarks.csv", samples_per_pose=350, poses=SUPPORTED_POSES)
-                    trainer = ModelTrainer("data/processed/pose_landmarks.csv")
+                    data_path = os.path.join(BASE_DIR, "data", "processed", "pose_landmarks.csv")
+                    create_dataset(data_path, samples_per_pose=350, poses=SUPPORTED_POSES)
+                    trainer = ModelTrainer(data_path)
                     trainer.train_and_evaluate()
-                    trainer.save_model()
+                    trainer.save_model(model_dir=os.path.join(BASE_DIR, "models"))
+                st.cache_resource.clear()
                 st.success("20-Pose model trained successfully! Please refresh or start camera.")
                 st.rerun()
 
@@ -620,7 +651,7 @@ def main():
         # Input Mode Selection
         input_mode = st.radio(
             "Camera Input Mode:",
-            ["🌐 Live Web Cam (WebRTC Stream)", "📸 Camera Snapshot (Instant)", "💻 Local Hardware Camera", "📁 Upload Pose Image"],
+            ["💻 Local Hardware Camera", "📸 Camera Snapshot (Instant)", "📁 Upload Pose Image"],
             horizontal=True
         )
 
@@ -643,31 +674,7 @@ def main():
             st.markdown('<div style="font-family: \'Cinzel\', serif; font-size: 1.25rem; font-weight: 800; color: #183B2E; margin-bottom: 12px;">📹 LIVE PRACTICE CAMERA FEED</div>', unsafe_allow_html=True)
             frame_placeholder = st.empty()
 
-            if input_mode == "🌐 Live Web Cam (WebRTC Stream)":
-                if HAS_WEBRTC:
-                    st.info("🌐 **Live Browser WebRTC Video Feed** — Click **START** below to allow camera access and stream live pose estimation directly from your web browser!")
-                    
-                    detector = get_webrtc_pose_detector()
-                    
-                    def transform_webrtc_frame(frame: av.VideoFrame) -> av.VideoFrame:
-                        img = frame.to_ndarray(format="bgr24")
-                        img = cv2.flip(img, 1)
-                        annotated_frame, results = detector.process_frame(img)
-                        annotated_frame = detector.draw_landmarks(annotated_frame, results, draw_bbox=True)
-                        return av.VideoFrame.from_ndarray(annotated_frame, format="bgr24")
-
-                    webrtc_streamer(
-                        key="asanavision-webrtc-stream",
-                        mode=WebRtcMode.SENDRECV,
-                        rtc_configuration=RTC_CONFIGURATION,
-                        video_frame_callback=transform_webrtc_frame,
-                        media_stream_constraints={"video": True, "audio": False},
-                        async_processing=True,
-                    )
-                else:
-                    st.warning("⚠️ `streamlit-webrtc` is initializing. Please switch to **'📸 Camera Snapshot (Instant)'** for instant snapshot posture tracking!")
-
-            elif input_mode == "💻 Local Hardware Camera":
+            if input_mode == "💻 Local Hardware Camera":
                 run_cam = st.toggle("🟢 Activate Local Hardware Camera Stream", value=False)
                 
                 if not run_cam:
@@ -684,13 +691,12 @@ def main():
                     if cap is None:
                         st.error(
                             "❌ **Unable to Access Local Server Hardware Webcam**\n\n"
-                            "• **Deploying on Streamlit Cloud / Web Server?** Cloud servers do not have physical USB cameras attached.\n"
-                            "  👉 **Please select '🌐 Live Web Cam (WebRTC Stream)' or '📸 Camera Snapshot (Instant)'** above to use your browser/mobile camera directly!\n\n"
-                            "• **Running Locally on PC?** Ensure your webcam is connected and not currently in use by Zoom, Teams, or another camera application."
+                            "• **Running Locally on PC?** Ensure your webcam is connected, Windows Camera privacy permission is enabled, and no other app (Zoom, Teams, Camera, another browser tab) is using it. You can also try a different **Camera Device Index** in the sidebar.\n\n"
+                            "• **Running on a Remote Cloud Server?** Cloud servers do not have physical USB cameras attached — use **'📸 Camera Snapshot (Instant)'** or **'📁 Upload Pose Image'** above."
                         )
                     else:
                         st.success(f"Connected to Camera Device #{active_idx} | Target Pose: **{selected_pose_guide}**")
-                        detector = PoseDetector(static_image_mode=False, min_detection_confidence=0.55)
+                        detector = get_live_pose_detector()
                         cam_status_placeholder = st.empty()
                         failed_read_count = 0
                         
@@ -772,7 +778,6 @@ def main():
 
                         finally:
                             cap.release()
-                            detector.close()
 
             elif input_mode == "📸 Camera Snapshot (Instant)":
                 img_file_buffer = st.camera_input("Take a photo of your yoga pose")
@@ -780,7 +785,7 @@ def main():
                     bytes_data = img_file_buffer.getvalue()
                     cv2_img = cv2.imdecode(np.frombuffer(bytes_data, np.uint8), cv2.IMREAD_COLOR)
                     
-                    detector = PoseDetector(static_image_mode=True, min_detection_confidence=0.55)
+                    detector = get_static_pose_detector()
                     (
                         annotated_frame,
                         predicted_pose,
@@ -788,7 +793,6 @@ def main():
                         evaluation,
                         angles_dict
                     ) = process_single_frame(cv2_img, detector, predictor, evaluator, target_pose_filter)
-                    detector.close()
 
                     frame_placeholder.image(annotated_frame, channels="BGR", use_container_width=True)
 
@@ -838,7 +842,7 @@ def main():
                     bytes_data = uploaded_file.read()
                     cv2_img = cv2.imdecode(np.frombuffer(bytes_data, np.uint8), cv2.IMREAD_COLOR)
 
-                    detector = PoseDetector(static_image_mode=True, min_detection_confidence=0.55)
+                    detector = get_static_pose_detector()
                     (
                         annotated_frame,
                         predicted_pose,
@@ -846,7 +850,6 @@ def main():
                         evaluation,
                         angles_dict
                     ) = process_single_frame(cv2_img, detector, predictor, evaluator, target_pose_filter)
-                    detector.close()
 
                     frame_placeholder.image(annotated_frame, channels="BGR", use_container_width=True)
 
@@ -950,8 +953,21 @@ def main():
                 """, unsafe_allow_html=True)
 
     with tab_eval:
-        st.markdown('<div style="font-family: \'Cinzel\', serif; font-size: 1.5rem; font-weight: 800; color: #183B2E; margin-bottom: 8px;">📊 Model Evaluation & Classifier Comparison</div>', unsafe_allow_html=True)
-        st.markdown("Measured performance metrics across scikit-learn Machine Learning models trained on normalized MediaPipe landmark features.")
+        st.markdown('<div style="font-family: \'Cinzel\', serif; font-size: 1.5rem; font-weight: 800; color: #183B2E; margin-bottom: 8px;">📊 Model Evaluation & System Architecture</div>', unsafe_allow_html=True)
+        st.markdown("Measured performance metrics across scikit-learn Machine Learning models trained on biomechanically normalized 3D MediaPipe landmark features.")
+
+        st.markdown("""
+        <div style="background-color: #FFFFFF; border: 1.5px solid #E9DDC8; border-radius: 14px; padding: 18px 22px; margin: 12px 0 20px 0;">
+            <div style="font-family: 'Cinzel', serif; font-size: 1.05rem; font-weight: 800; color: #183B2E; margin-bottom: 10px;">🧠 5-Stage Real-Time ML & Biomechanics Pipeline</div>
+            <div style="display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; font-size: 0.88rem; color: #183B2E;">
+                <div style="background: #F6F0E4; padding: 10px; border-radius: 10px; border: 1px solid #E9DDC8;"><b>1. Video Capture</b><br>OpenCV BGR frame acquisition &amp; horizontal mirror</div>
+                <div style="background: #F6F0E4; padding: 10px; border-radius: 10px; border: 1px solid #E9DDC8;"><b>2. Pose Estimation</b><br>MediaPipe BlazePose extracts 33 3D body landmarks</div>
+                <div style="background: #F6F0E4; padding: 10px; border-radius: 10px; border: 1px solid #E9DDC8;"><b>3. Feature Vector</b><br>Hip-centered, torso-scaled 99 coords + 10 joint angles (109-D)</div>
+                <div style="background: #F6F0E4; padding: 10px; border-radius: 10px; border: 1px solid #E9DDC8;"><b>4. ML Classifier</b><br>Random Forest (250 trees) + temporal majority smoothing</div>
+                <div style="background: #F6F0E4; padding: 10px; border-radius: 10px; border: 1px solid #E9DDC8;"><b>5. Angle Coaching</b><br>Symmetry-aware biomechanical rules &amp; live accuracy %</div>
+            </div>
+        </div>
+        """, unsafe_allow_html=True)
 
         metrics_data = load_metrics_json()
 
@@ -976,15 +992,15 @@ def main():
                 st.markdown('<div style="font-size: 1.05rem; font-weight: 800; color: #183B2E; margin-bottom: 10px;">Random Forest Confusion Matrix</div>', unsafe_allow_html=True)
                 rf_m = metrics_data.get("Random Forest")
                 if rf_m:
-                    fig_rf = plot_confusion_matrix(np.array(rf_m["confusion_matrix"]), rf_m["labels"])
-                    st.pyplot(fig_rf)
+                    png_rf = render_confusion_matrix_png(tuple(tuple(r) for r in rf_m["confusion_matrix"]), tuple(rf_m["labels"]))
+                    st.image(png_rf, use_container_width=True)
 
             with col_cm2:
                 st.markdown('<div style="font-size: 1.05rem; font-weight: 800; color: #183B2E; margin-bottom: 10px;">Support Vector Machine (SVM) Confusion Matrix</div>', unsafe_allow_html=True)
                 svm_m = metrics_data.get("SVM")
                 if svm_m:
-                    fig_svm = plot_confusion_matrix(np.array(svm_m["confusion_matrix"]), svm_m["labels"])
-                    st.pyplot(fig_svm)
+                    png_svm = render_confusion_matrix_png(tuple(tuple(r) for r in svm_m["confusion_matrix"]), tuple(svm_m["labels"]))
+                    st.image(png_svm, use_container_width=True)
         else:
             st.info("Model evaluation metrics JSON not found. Train the model via `python scripts/train.py` to populate performance data.")
 
