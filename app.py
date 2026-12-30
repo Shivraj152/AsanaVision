@@ -418,15 +418,28 @@ def _try_open_camera(idx: int, backend=None):
 def open_webcam(device_index: int = 0):
     """
     Robust camera initialization supporting Windows (DirectShow/MSMF), Linux/macOS, and multi-index probing.
+    Releases any stale capture handle from interrupted Streamlit reruns before opening.
     """
+    prev_cap = st.session_state.pop("_active_cap", None)
+    if prev_cap is not None:
+        try:
+            prev_cap.release()
+            time.sleep(0.2)
+        except Exception:
+            pass
+
     backends = [cv2.CAP_DSHOW, cv2.CAP_MSMF, None] if sys.platform.startswith("win") else [None]
     indices = [device_index] + [i for i in range(4) if i != device_index]
 
-    for idx in indices:
-        for backend in backends:
-            cap = _try_open_camera(idx, backend)
-            if cap is not None:
-                return cap, idx
+    for attempt in range(2):
+        for idx in indices:
+            for backend in backends:
+                cap = _try_open_camera(idx, backend)
+                if cap is not None:
+                    st.session_state["_active_cap"] = cap
+                    return cap, idx
+        if attempt == 0:
+            time.sleep(0.25)
 
     return None, device_index
 
@@ -564,9 +577,11 @@ def main():
     selected_model_name = st.sidebar.selectbox("Select ML Classifier", available_models, index=0)
     
     all_20_poses = sorted(list(YOGA_POSE_GUIDES.keys()))
+    default_pose_idx = all_20_poses.index("Tadasana") if "Tadasana" in all_20_poses else 0
     selected_pose_guide = st.sidebar.selectbox(
         "Select Practice Yoga Pose (20 Poses)",
-        all_20_poses
+        all_20_poses,
+        index=default_pose_idx
     )
     
     auto_detect_mode = st.sidebar.checkbox("Auto-detect Any Pose Automatically", value=True)
